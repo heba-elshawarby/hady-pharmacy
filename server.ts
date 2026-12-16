@@ -93,7 +93,11 @@ app.post('/api/fill-active-ingredients', async (req, res) => {
 لكل صنف في القائمة التالية، حدد بدقة:
 1. activeIngredient: المادة الفعالة العلمية (Active Ingredient) بالاسم العلمي الإنجليزي والعربي (مثال: "Paracetamol + Caffeine (باراسيتامول + كافيين)"). للمستحضرات والفيتامينات اذكر المكونات الرئيسية.
 2. form: الشكل الصيدلاني بالإنجليزية فقط من هذه القائمة (tablet, capsule, syrup, drops, cream, injection, spray, sachet, shampoo, oil, vitamin, suppository, pack).
-3. nameEn: الاسم التجاري بالإنجليزية إن أمكن استنتاجه (أو اتركه فارغاً لو غير واضح).
+3. category: القسم الأنسب من هذه القائمة فقط:
+   - للأدوية: syrup, antibiotic, pain, diabetes, hypertension, digestive, vitamins, cold_flu, other_meds
+   - للمستحضرات: hair_shampoo, oils_serum, creams_moisturizer, cleanser_face, sunscreen_beauty, baby_care
+   - لصحة الرجل: mens_vitality, mens_protection, mens_supplements
+4. nameEn: الاسم التجاري بالإنجليزية إن أمكن استنتاجه (أو اتركه فارغاً لو غير واضح).
 حافظ على نفس الـ id المرفق مع كل صنف دون أي تغيير.
 
 الأدوية:
@@ -132,9 +136,13 @@ ${JSON.stringify(itemsToProcess, null, 2)}`;
                     type: 'string',
                     description: 'Dosage form from: tablet, capsule, syrup, drops, cream, injection, spray, sachet, shampoo, oil, vitamin, suppository, pack'
                   },
+                  category: {
+                    type: 'string',
+                    description: 'Exact category id from: syrup, antibiotic, pain, diabetes, hypertension, digestive, vitamins, cold_flu, other_meds, hair_shampoo, oils_serum, creams_moisturizer, cleanser_face, sunscreen_beauty, baby_care, mens_vitality, mens_protection, mens_supplements'
+                  },
                   nameEn: { type: 'string', description: 'English brand name if known' }
                 },
-                required: ['id', 'activeIngredient', 'form']
+                required: ['id', 'activeIngredient', 'form', 'category']
               }
             }
           }
@@ -146,6 +154,7 @@ ${JSON.stringify(itemsToProcess, null, 2)}`;
             id: String(r.id ?? ''),
             active: String(r.activeIngredient || r.active || '').trim(),
             form: String(r.form || 'tablet').trim(),
+            category: String(r.category || '').trim(),
             nameEn: String(r.nameEn || '').trim()
           }));
           break;

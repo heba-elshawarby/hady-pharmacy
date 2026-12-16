@@ -143,7 +143,7 @@ export const MedicineCard: React.FC<MedicineCardProps> = ({ medicine, onAddToCar
                       )}
                     </span>
                     <span className="text-[11px] opacity-95 font-black mt-0.5">
-                      {opt.price.toFixed(2)} ج.م
+                      {opt.price > 0 ? `${opt.price.toFixed(2)} ج.م` : 'السعر عند التأكيد'}
                     </span>
                   </button>
                 );

@@ -32,6 +32,7 @@ import {
   getCategoryBadgeInfo,
   detectSmartDepartmentAndCategory,
   autoClassifyInventoryList,
+  STORE_CATEGORIES,
   MEDICINE_CATEGORIES,
   COSMETICS_CATEGORIES,
   MENS_CATEGORIES
@@ -61,7 +62,8 @@ import {
   Copy,
   Check,
   ExternalLink,
-  Download
+  Download,
+  Zap
 } from 'lucide-react';
 import { copyToClipboard, getGoogleImagesUrl } from '../utils/clipboard';
 
@@ -100,6 +102,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
   const [showAutoAssignImagesModal, setShowAutoAssignImagesModal] = useState(false);
   const [isAutoAssigningImages, setIsAutoAssigningImages] = useState(false);
   const [imageAssignProgress, setImageAssignProgress] = useState<{ current: number; total: number } | null>(null);
+  const [isRunningFullSetup, setIsRunningFullSetup] = useState(false);
   const [showDeduplicateModal, setShowDeduplicateModal] = useState(false);
   const [copiedMedId, setCopiedMedId] = useState<string | null>(null);
   const [selectedMedicineForAlternatives, setSelectedMedicineForAlternatives] = useState<Medicine | null>(null);
@@ -491,6 +494,10 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
       });
     }
 
+    // Auto-route all imported medicines into their exact departments & categories immediately
+    const { updatedMedicines: classifiedList } = autoClassifyInventoryList(updatedList);
+    updatedList = classifiedList;
+
     onUpdateMedicines(updatedList);
     saveLocalInventory(updatedList);
 
@@ -499,16 +506,17 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
       console.warn('Background bulk sync warning:', err);
     });
 
-    setStatusMessage(`تم استيراد ${importedMeds.length} صنف بنجاح! أصبح إجمالي المخزون الآن: ${updatedList.length} صنف ✅`);
+    setStatusMessage(`تم استيراد ${importedMeds.length} صنف وتوجيههم لأقسامهم تلقائياً! إجمالي المخزون الآن: ${updatedList.length} صنف ✅`);
     setTimeout(() => setStatusMessage(''), 7000);
 
     if (autoFillActive) {
       await runAutoFillActiveForList(updatedList, autoAssignImages);
     } else if (autoAssignImages) {
       const imgResult = await batchAssignMedicineImages(updatedList, undefined, true);
-      onUpdateMedicines(imgResult.updatedMeds);
-      saveLocalInventory(imgResult.updatedMeds);
-      setStatusMessage(`تم استيراد ${importedMeds.length} صنف وتعيين الصور التلقائية بنجاح! 🖼️✅`);
+      const { updatedMedicines: finalList } = autoClassifyInventoryList(imgResult.updatedMeds);
+      onUpdateMedicines(finalList);
+      saveLocalInventory(finalList);
+      setStatusMessage(`تم استيراد ${importedMeds.length} صنف وتوجيه الأقسام وتعيين الصور التلقائية بنجاح! 🖼️✅`);
       setTimeout(() => setStatusMessage(''), 6000);
     }
   };
@@ -603,32 +611,38 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
     (m) => (!m.active || !m.active.trim()) && ((m.nameAr || m.name || '').replace(/[0-9.\s\-_/]/g, '').length >= 2)
   ).length;
 
-  const runAutoFillActiveForList = async (sourceList: Medicine[], alsoAssignImages = true) => {
+  const runAutoFillActiveForList = async (sourceList: Medicine[], alsoAssignImages = true): Promise<Medicine[]> => {
     const missingMeds = sourceList.filter(
       (m) => (!m.active || !m.active.trim()) && ((m.nameAr || m.name || '').replace(/[0-9.\s\-_/]/g, '').length >= 2)
     );
 
     if (missingMeds.length === 0) {
+      const { updatedMedicines: preClassified } = autoClassifyInventoryList(sourceList);
       if (alsoAssignImages) {
-        const imgRes = await batchAssignMedicineImages(sourceList, undefined, true);
+        const imgRes = await batchAssignMedicineImages(preClassified, undefined, true);
         onUpdateMedicines(imgRes.updatedMeds);
         saveLocalInventory(imgRes.updatedMeds);
+        return imgRes.updatedMeds;
       }
-      return;
+      onUpdateMedicines(preClassified);
+      saveLocalInventory(preClassified);
+      return preClassified;
     }
 
     setIsAutoFillingActive(true);
     setAutoFillProgress({ current: 0, total: missingMeds.length });
 
+    let currentList = [...sourceList];
+    const validCategorySet = new Set(STORE_CATEGORIES.map((c) => c.id));
+
     try {
       const BATCH_SIZE = 80;
       let updatedTotal = 0;
-      let currentList = [...sourceList];
       const modifiedMeds: Medicine[] = [];
 
       for (let i = 0; i < missingMeds.length; i += BATCH_SIZE) {
         const batch = missingMeds.slice(i, i + BATCH_SIZE);
-        let results: { id: string; active: string; form?: string; nameEn?: string }[] = [];
+        let results: { id: string; active: string; form?: string; category?: string; nameEn?: string }[] = [];
 
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
@@ -653,11 +667,26 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
                 nameEn: med.nameEn || found.nameEn?.trim() || ''
               };
               const smart = detectSmartDepartmentAndCategory(enriched);
+              const aiCat = found.category && validCategorySet.has(found.category) ? found.category : '';
+              const isGenericSmart =
+                smart.category === 'other_meds' ||
+                smart.category === 'all_cosmetics' ||
+                smart.category === 'all_mens';
+              const finalCategory = !isGenericSmart ? smart.category : aiCat || smart.category;
+              const finalDepartment = !isGenericSmart
+                ? smart.department
+                : aiCat
+                ? getMedicineDepartment({ ...enriched, category: aiCat })
+                : smart.department;
+
               const updatedMed: Medicine = {
                 ...enriched,
-                department: med.department || smart.department,
-                category: med.category || smart.category,
-                img: alsoAssignImages ? getMedicineImageUrl(enriched, true) : med.img
+                department: finalDepartment,
+                category: finalCategory,
+                img:
+                  alsoAssignImages && (!med.img || isPlaceholderOrGenericImage(med.img))
+                    ? getMedicineImageUrl(enriched, true)
+                    : med.img
               };
               modifiedMeds.push(updatedMed);
               updatedTotal++;
@@ -680,18 +709,25 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
         }
       }
 
+      const { updatedMedicines: finalClassified } = autoClassifyInventoryList(currentList);
+      currentList = finalClassified;
+      onUpdateMedicines(currentList);
+      saveLocalInventory(currentList);
+
       if (modifiedMeds.length > 0) {
         bulkUpsertMedicinesRemote(modifiedMeds).catch((err) => {
           console.warn('Bulk sync after active fill warning:', err);
         });
       }
 
-      setStatusMessage(`تم بنجاح إدخال المواد الفعالة وتعيين الصور لـ ${updatedTotal} صنف بالذكاء الاصطناعي وحفظها! ✨💊🖼️`);
+      setStatusMessage(`تم بنجاح إدخال المواد الفعالة وتوجيه الأقسام وتعيين الصور لـ ${updatedTotal} صنف بالذكاء الاصطناعي وحفظها! ✨💊🖼️`);
       setTimeout(() => setStatusMessage(''), 7000);
+      return currentList;
     } catch (err: any) {
       console.error('Error auto-filling active ingredients:', err);
       setStatusMessage(`تنبيه: ${err?.message || 'حدث خطأ أثناء الاتصال بخدمة الذكاء الاصطناعي.'}`);
       setTimeout(() => setStatusMessage(''), 8000);
+      return currentList;
     } finally {
       setIsAutoFillingActive(false);
       setAutoFillProgress(null);
@@ -751,6 +787,46 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
     } finally {
       setIsAutoAssigningImages(false);
       setImageAssignProgress(null);
+    }
+  };
+
+  const handleOneClickFullAutoSetup = async () => {
+    if (isRunningFullSetup || isAutoFillingActive || isAutoAssigningImages) return;
+    setIsRunningFullSetup(true);
+    setStatusMessage('جاري تجهيز وتنظيم المخزون بالكامل (المواد الفعالة + الأقسام + الصور + السحابة)... ⚡');
+
+    try {
+      // 1. Classify existing items immediately
+      const { updatedMedicines: preClassified } = autoClassifyInventoryList(medicines);
+      onUpdateMedicines(preClassified);
+      saveLocalInventory(preClassified);
+
+      // 2. Fill missing active ingredients, dosage forms & AI categories
+      const afterAiList = await runAutoFillActiveForList(preClassified, true);
+
+      // 3. Assign accurate pharmaceutical images across the entire inventory and sync remotely
+      setIsAutoAssigningImages(true);
+      const imgResult = await batchAssignMedicineImages(
+        afterAiList,
+        (current, total) => setImageAssignProgress({ current, total }),
+        true
+      );
+      const { updatedMedicines: finalClassified } = autoClassifyInventoryList(imgResult.updatedMeds);
+      onUpdateMedicines(finalClassified);
+      saveLocalInventory(finalClassified);
+
+      setStatusMessage(
+        `تم تجهيز وتنظيم كل المخزون (${finalClassified.length} صنف: المواد الفعالة + الأقسام + الصور + المزامنة السحابية) بضغطة واحدة! ⚡✅`
+      );
+      setTimeout(() => setStatusMessage(''), 8000);
+    } catch (err: any) {
+      console.error('One-click full setup error:', err);
+      setStatusMessage(`تنبيه: ${err?.message || 'حدث خطأ أثناء التجهيز التلقائي.'}`);
+      setTimeout(() => setStatusMessage(''), 7000);
+    } finally {
+      setIsAutoAssigningImages(false);
+      setImageAssignProgress(null);
+      setIsRunningFullSetup(false);
     }
   };
 
@@ -875,6 +951,27 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
 
             {!isReadOnly ? (
               <>
+                {/* One-Click Full Inventory Setup Master Button */}
+                <button
+                  type="button"
+                  onClick={handleOneClickFullAutoSetup}
+                  disabled={isRunningFullSetup || isAutoFillingActive || isAutoAssigningImages}
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl font-black text-xs sm:text-sm shadow-lg transition-all cursor-pointer active:scale-95 border-2 border-[#fde047] text-white whitespace-nowrap shrink-0 disabled:opacity-60"
+                  style={{
+                    backgroundColor: '#0f766e',
+                    backgroundImage: 'linear-gradient(135deg, #059669 0%, #0284c7 55%, #4f46e5 100%)',
+                    color: '#ffffff'
+                  }}
+                  title="إكمال المواد الفعالة + ربط الصور + توجيه الأقسام + المزامنة السحابية بضغطة واحدة"
+                >
+                  <Zap className={`w-4 h-4 text-[#fde047] ${isRunningFullSetup ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isRunningFullSetup
+                      ? 'جاري تجهيز وتنظيم كل المخزون...'
+                      : 'تجهيز وتنظيم كل المخزون بضغطة واحدة ⚡'}
+                  </span>
+                </button>
+
                 {/* Auto Classify & Route All Items Button */}
                 <button
                   type="button"

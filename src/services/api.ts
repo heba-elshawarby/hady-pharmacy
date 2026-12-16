@@ -28,6 +28,7 @@ import {
 import { getMedicineImageUrl, isPlaceholderOrGenericImage } from '../utils/medicineImage';
 import { smartMatchesMedicineQuery } from '../utils/medicalSearch';
 import { deduplicateMedicinesList } from '../utils/deduplication';
+import { detectSmartDepartmentAndCategory } from '../utils/categories';
 
 import {
   collection,
@@ -192,10 +193,10 @@ export function getUnitOptions(m: Medicine): UnitOption[] {
 
   // 1. Box option (علبة)
   const boxStock = m.qty1 > 0 ? m.qty1 : (m.boxStock ?? 0);
-  const boxPrice = m.price1 > 0 ? m.price1 : (m.boxPrice || m.price);
+  const boxPrice = m.price1 > 0 ? m.price1 : (m.boxPrice || m.price || 0);
   const boxLabel = m.unit1 || 'علبة';
 
-  if (boxStock > 0 && boxPrice > 0) {
+  if (boxStock > 0) {
     out.push({
       key: 'u1',
       label: boxLabel,
@@ -217,7 +218,7 @@ export function getUnitOptions(m: Medicine): UnitOption[] {
     const stripsFromBoxes = boxStock > 0 ? boxStock * 2 : 0;
     const totalStripStock = explicitStripStock > 0 ? explicitStripStock + stripsFromBoxes : stripsFromBoxes;
 
-    if (totalStripStock > 0 && stripPrice > 0) {
+    if (totalStripStock > 0 && (stripPrice > 0 || boxPrice === 0)) {
       out.push({
         key: 'u2',
         label: m.unit2 && m.unit2 !== 'علبة' ? m.unit2 : 'شريط',
@@ -228,11 +229,11 @@ export function getUnitOptions(m: Medicine): UnitOption[] {
   }
 
   // Fallback: If neither was added, but generic stock exists
-  if (out.length === 0 && m.qty > 0 && m.price > 0) {
+  if (out.length === 0 && m.qty > 0) {
     out.push({
       key: 'base',
       label: m.unit1 || 'وحدة',
-      price: m.price,
+      price: m.price || 0,
       stock: m.qty
     });
   }
@@ -493,16 +494,27 @@ export async function fetchInventory(): Promise<{ medicines: Medicine[]; source:
         merged = mapped;
       }
 
-      // Filter again against deleted IDs and ensure images are set (upgrade generic placeholders automatically)
+      // Filter again against deleted IDs, auto-classify departments/categories, and upgrade generic placeholders automatically
       merged = merged
         .filter((m) => !deletedIds.has(String(m.id)))
-        .map((m) => ({
-          ...m,
-          img:
-            m.img && m.img.trim().length > 5 && !isPlaceholderOrGenericImage(m.img)
-              ? m.img
-              : getMedicineImageUrl(m, true)
-        }));
+        .map((m) => {
+          const needsSmartCategory =
+            !m.category ||
+            m.category === 'all_meds' ||
+            m.category === 'other_meds' ||
+            m.category === 'all_cosmetics' ||
+            m.category === 'all_mens';
+          const smart = !m.department || needsSmartCategory ? detectSmartDepartmentAndCategory(m) : null;
+          return {
+            ...m,
+            department: m.department || smart?.department,
+            category: !needsSmartCategory ? m.category : (smart?.category || m.category),
+            img:
+              m.img && m.img.trim().length > 5 && !isPlaceholderOrGenericImage(m.img)
+                ? m.img
+                : getMedicineImageUrl(m, true)
+          };
+        });
 
       // Automatically clean and merge any duplicates from remote rows
       const { cleanedMedicines, deletedIds: autoDeletedIds } = deduplicateMedicinesList(merged);
@@ -529,10 +541,21 @@ export async function fetchInventory(): Promise<{ medicines: Medicine[]; source:
     const combined = [...localCustomized, ...missingInitials];
     const cleanLocal = combined
       .filter((m) => !deletedIds.has(String(m.id)))
-      .map((m) => ({
-        ...m,
-        img: m.img && m.img.trim().length > 5 ? m.img : getMedicineImageUrl(m)
-      }));
+      .map((m) => {
+        const needsSmartCategory =
+          !m.category ||
+          m.category === 'all_meds' ||
+          m.category === 'other_meds' ||
+          m.category === 'all_cosmetics' ||
+          m.category === 'all_mens';
+        const smart = !m.department || needsSmartCategory ? detectSmartDepartmentAndCategory(m) : null;
+        return {
+          ...m,
+          department: m.department || smart?.department,
+          category: !needsSmartCategory ? m.category : (smart?.category || m.category),
+          img: m.img && m.img.trim().length > 5 ? m.img : getMedicineImageUrl(m)
+        };
+      });
 
     // Deduplicate local combined medicines
     const { cleanedMedicines: finalClean, deletedIds: autoDeletedIds } = deduplicateMedicinesList(cleanLocal);
@@ -548,10 +571,15 @@ export async function fetchInventory(): Promise<{ medicines: Medicine[]; source:
 
   const cleanInitial = INITIAL_MEDICINES
     .filter((m) => !deletedIds.has(String(m.id)))
-    .map((m) => ({
-      ...m,
-      img: m.img && m.img.trim().length > 5 ? m.img : getMedicineImageUrl(m)
-    }));
+    .map((m) => {
+      const smart = !m.department || !m.category ? detectSmartDepartmentAndCategory(m) : null;
+      return {
+        ...m,
+        department: m.department || smart?.department,
+        category: m.category || smart?.category,
+        img: m.img && m.img.trim().length > 5 ? m.img : getMedicineImageUrl(m)
+      };
+    });
 
   const { cleanedMedicines: finalInitial, deletedIds: initDeletedIds } = deduplicateMedicinesList(cleanInitial);
   if (initDeletedIds.length > 0) {
@@ -1465,7 +1493,7 @@ export function matchPrescriptionWithInventory(
 
 export async function fillActiveIngredientsBatch(
   medsToProcess: Medicine[]
-): Promise<{ id: string; active: string; form?: string; nameEn?: string }[]> {
+): Promise<{ id: string; active: string; form?: string; category?: string; nameEn?: string }[]> {
   try {
     const res = await fetch('/api/fill-active-ingredients', {
       method: 'POST',

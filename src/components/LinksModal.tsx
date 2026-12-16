@@ -73,7 +73,7 @@ export const LinksModal: React.FC<LinksModalProps> = ({
   if (!isOpen) return null;
 
   const CUSTOM_DOMAIN = 'https://hebaelshawarby.com';
-  const CLOUD_TARGET_HOST = 'ais-pre-pg6ss2bf6mqtdyithuwnb4-188024344176.europe-west2.run.app';
+  const CLOUD_TARGET_HOST = 'ais-pre-epotj4ilkatrsjl7jqujuj-317276822356.europe-west1.run.app';
 
   const origin = window.location.origin;
   const pathname = window.location.pathname.replace(/\/admin\/?$/, '').replace(/\/delivery\/?$/, '').replace(/\/$/, '') || '';

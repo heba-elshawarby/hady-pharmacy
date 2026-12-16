@@ -624,6 +624,7 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('ايموكس') ||
     text.includes('emox') ||
     text.includes('كلافولانات') ||
+    text.includes('كلافولانيك') ||
     text.includes('clavulanic') ||
     text.includes('زيثروماكس') ||
     text.includes('zithromax') ||
@@ -647,6 +648,24 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('أموكسيسيلين') ||
     text.includes('اموكسيسيلين') ||
     text.includes('amoxicillin') ||
+    text.includes('ampicillin') ||
+    text.includes('sulbactam') ||
+    text.includes('cefixime') ||
+    text.includes('ceftriaxone') ||
+    text.includes('cefadroxil') ||
+    text.includes('cephalexin') ||
+    text.includes('cefdinir') ||
+    text.includes('cefuroxime') ||
+    text.includes('levofloxacin') ||
+    text.includes('moxifloxacin') ||
+    text.includes('ofloxacin') ||
+    text.includes('doxycycline') ||
+    text.includes('clarithromycin') ||
+    text.includes('erythromycin') ||
+    text.includes('clindamycin') ||
+    text.includes('fusidic') ||
+    text.includes('gentamicin') ||
+    text.includes('lincomycin') ||
     text.includes('كلاسيد') ||
     text.includes('klacid')
   ) {
@@ -681,7 +700,24 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('زيرتك') ||
     text.includes('zyrtec') ||
     text.includes('كلاريتين') ||
-    text.includes('claritine')
+    text.includes('claritine') ||
+    text.includes('cetirizine') ||
+    text.includes('levocetirizine') ||
+    text.includes('loratadine') ||
+    text.includes('desloratadine') ||
+    text.includes('fexofenadine') ||
+    text.includes('pseudoephedrine') ||
+    text.includes('chlorpheniramine') ||
+    text.includes('ambroxol') ||
+    text.includes('bromhexine') ||
+    text.includes('acetylcysteine') ||
+    text.includes('carbocisteine') ||
+    text.includes('montelukast') ||
+    text.includes('salbutamol') ||
+    text.includes('budesonide') ||
+    text.includes('fluticasone') ||
+    text.includes('oxymetazoline') ||
+    text.includes('xylometazoline')
   ) {
     return 'cold_flu';
   }
@@ -698,7 +734,9 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('أماريل') ||
     text.includes('amaryl') ||
     text.includes('جليمبيريد') ||
+    text.includes('جليميبيريد') ||
     text.includes('glimepiride') ||
+    text.includes('gliclazide') ||
     text.includes('جانوفيا') ||
     text.includes('januvia') ||
     text.includes('سيتاجليبتين') ||
@@ -707,6 +745,10 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('galvus') ||
     text.includes('فيلداجليبتين') ||
     text.includes('vildagliptin') ||
+    text.includes('linagliptin') ||
+    text.includes('empagliflozin') ||
+    text.includes('dapagliflozin') ||
+    text.includes('pioglitazone') ||
     text.includes('دايمكرون') ||
     text.includes('diamicron') ||
     text.includes('فورسيجا') ||
@@ -740,6 +782,24 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('exforge') ||
     text.includes('فالسارتان') ||
     text.includes('valsartan') ||
+    text.includes('losartan') ||
+    text.includes('candesartan') ||
+    text.includes('telmisartan') ||
+    text.includes('irbesartan') ||
+    text.includes('ramipril') ||
+    text.includes('enalapril') ||
+    text.includes('lisinopril') ||
+    text.includes('nebivolol') ||
+    text.includes('carvedilol') ||
+    text.includes('atenolol') ||
+    text.includes('atorvastatin') ||
+    text.includes('rosuvastatin') ||
+    text.includes('simvastatin') ||
+    text.includes('furosemide') ||
+    text.includes('spironolactone') ||
+    text.includes('clopidogrel') ||
+    text.includes('rivaroxaban') ||
+    text.includes('apixaban') ||
     text.includes('ناتريليكس') ||
     text.includes('natrilix') ||
     text.includes('إنديرال') ||
@@ -754,6 +814,9 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('معدة') ||
     text.includes('حموضة') ||
     text.includes('إسهال') ||
+    text.includes('امساك') ||
+    text.includes('إمساك') ||
+    text.includes('قولون') ||
     text.includes('digestive') ||
     text.includes('stomach') ||
     text.includes('antinal') ||
@@ -764,15 +827,29 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('gastrozole') ||
     text.includes('أوميبرازول') ||
     text.includes('omeprazole') ||
+    text.includes('esomeprazole') ||
+    text.includes('lansoprazole') ||
+    text.includes('rabeprazole') ||
+    text.includes('famotidine') ||
     text.includes('كونترولوك') ||
     text.includes('controloc') ||
     text.includes('بانتوبرازول') ||
     text.includes('pantoprazole') ||
     text.includes('موتيليوم') ||
     text.includes('motilium') ||
+    text.includes('domperidone') ||
+    text.includes('itopride') ||
+    text.includes('mebeverine') ||
+    text.includes('trimebutine') ||
+    text.includes('simethicone') ||
+    text.includes('lactulose') ||
+    text.includes('bisacodyl') ||
+    text.includes('hyoscine') ||
+    text.includes('silymarin') ||
     text.includes('مترونيدازول') ||
     text.includes('فلاجيل') ||
-    text.includes('flagyl')
+    text.includes('flagyl') ||
+    text.includes('metronidazole')
   ) {
     return 'digestive';
   }
@@ -791,7 +868,18 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('حديد') ||
     text.includes('iron') ||
     text.includes('دافاليندي') ||
-    text.includes('d3')
+    text.includes('d3') ||
+    text.includes('cholecalciferol') ||
+    text.includes('folic') ||
+    text.includes('cyanocobalamin') ||
+    text.includes('methylcobalamin') ||
+    text.includes('thiamine') ||
+    text.includes('pyridoxine') ||
+    text.includes('ascorbic') ||
+    text.includes('biotin') ||
+    text.includes('magnesium') ||
+    text.includes('selenium') ||
+    text.includes('multivitamin')
   ) {
     return 'vitamins';
   }
@@ -805,6 +893,7 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('panadol') ||
     text.includes('باراسيتامول') ||
     text.includes('paracetamol') ||
+    text.includes('acetaminophen') ||
     text.includes('بروفين') ||
     text.includes('brufen') ||
     text.includes('إيبوبروفين') ||
@@ -813,6 +902,15 @@ export function getMedicineCategory(m: Medicine): string {
     text.includes('ketofan') ||
     text.includes('كتافلام') ||
     text.includes('cataflam') ||
+    text.includes('diclofenac') ||
+    text.includes('ketoprofen') ||
+    text.includes('ketorolac') ||
+    text.includes('meloxicam') ||
+    text.includes('celecoxib') ||
+    text.includes('etoricoxib') ||
+    text.includes('naproxen') ||
+    text.includes('piroxicam') ||
+    text.includes('chymotrypsin') ||
     text.includes('سيتال') ||
     text.includes('cetal')
   ) {

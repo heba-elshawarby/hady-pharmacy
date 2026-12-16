@@ -166,7 +166,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                       <div className="flex-1 min-w-0">
                         <h4 className="font-bold text-sm text-[#15345b] truncate">{item.name}</h4>
                         <p className="text-xs text-gray-500 mt-0.5">
-                          {item.unitLabel} — {item.price.toFixed(2)} ج.م للوحدة
+                          {item.unitLabel} — {item.price > 0 ? `${item.price.toFixed(2)} ج.م للوحدة` : 'السعر عند التأكيد'}
                         </p>
                       </div>
 
@@ -195,7 +195,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                       {/* Total for item & Delete */}
                       <div className="text-left flex items-center gap-2">
                         <span className="font-bold text-xs text-[#0755b8]">
-                          {(item.price * item.qty).toFixed(2)} ج.م
+                          {item.price > 0 ? `${(item.price * item.qty).toFixed(2)} ج.م` : 'عند التأكيد'}
                         </span>
                         <button
                           type="button"
@@ -212,7 +212,9 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   {/* Total Box */}
                   <div className="p-3.5 bg-[#eaf4ff] border border-[#dbeaff] rounded-2xl flex items-center justify-between text-[#0755b8] font-bold">
                     <span>إجمالي الطلب:</span>
-                    <span className="text-lg font-black">{total.toFixed(2)} ج.م</span>
+                    <span className="text-lg font-black">
+                      {total > 0 ? `${total.toFixed(2)} ج.م` : 'يُحدد عند التأكيد'}
+                    </span>
                   </div>
                 </div>
               )}
