@@ -1,0 +1,10 @@
+{
+  "name": "Remix Remix Remix heba-pharmacy/hadi",
+  "description": "Imported from GitHub",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ],
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
