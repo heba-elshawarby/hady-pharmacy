@@ -128,6 +128,8 @@ export const DOSAGE_FORM_IMAGES = {
   injection: 'https://images.unsplash.com/photo-1583912267670-6575ad472688?w=500&auto=format&fit=crop&q=80',
   spray: 'https://images.unsplash.com/photo-1607613009820-a29f7bb81c04?w=500&auto=format&fit=crop&q=80',
   sachet: 'https://images.unsplash.com/photo-1584017911766-d451b3d0e843?w=500&auto=format&fit=crop&q=80',
+  vitamin: 'https://images.unsplash.com/photo-1550572017-edd951b55104?w=500&auto=format&fit=crop&q=80',
+  suppository: 'https://images.unsplash.com/photo-1576602976047-174e57a47881?w=500&auto=format&fit=crop&q=80',
   pack: 'https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?w=500&auto=format&fit=crop&q=80'
 };
 
@@ -231,6 +233,12 @@ export function getMedicineImageUrl(
   if (doseText.includes('كبسول') || doseText.includes('capsule')) {
     return DOSAGE_FORM_IMAGES.capsule;
   }
+  if (doseText.includes('فيتامين') || doseText.includes('vitamin') || doseText.includes('مكمل')) {
+    return DOSAGE_FORM_IMAGES.vitamin;
+  }
+  if (doseText.includes('لبوس') || doseText.includes('تحاميل') || doseText.includes('suppository')) {
+    return DOSAGE_FORM_IMAGES.suppository;
+  }
   if (doseText.includes('عبوة') || doseText.includes('pack') || doseText.includes('box')) {
     return DOSAGE_FORM_IMAGES.pack;
   }
@@ -259,6 +267,10 @@ export const MedicineThumbnail: React.FC<MedicineThumbnailProps> = ({
 }) => {
   const [hasError, setHasError] = useState(false);
   const imageUrl = getMedicineImageUrl(medicine);
+
+  React.useEffect(() => {
+    setHasError(false);
+  }, [imageUrl]);
 
   return (
     <div

@@ -616,6 +616,7 @@ export const App: React.FC = () => {
         profile={profile}
         onOpenAuth={() => setIsAuthOpen(true)}
         onLogout={handleLogout}
+        onOpenAdmin={() => navigateToMode('admin')}
         onOpenLinks={() => setShowLinksModal(true)}
         onScrollToOrders={scrollToOrders}
         onOpenPrescription={() => setIsPrescriptionModalOpen(true)}
@@ -1026,6 +1027,14 @@ export const App: React.FC = () => {
             <div className="opacity-80 text-xs mt-1">استلام الطلب والتوصيل للباب</div>
           </div>
           <div className="flex items-center gap-3 flex-wrap justify-center">
+            <button
+              type="button"
+              onClick={() => navigateToMode('admin')}
+              className="bg-[#f20c69] hover:bg-[#d8085b] text-white px-3.5 py-1.5 rounded-xl flex items-center gap-1.5 transition-all cursor-pointer text-xs font-bold shadow-xs"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>دخول لوحة الإدارة</span>
+            </button>
             <button
               type="button"
               onClick={() => setShowLinksModal(true)}

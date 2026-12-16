@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import * as XLSX from 'xlsx';
 import { Medicine } from '../types';
 import {
   norm,
@@ -10,6 +11,7 @@ import {
   createMedicineRemote,
   updateMedicineRemote,
   deleteMedicineRemote,
+  bulkUpsertMedicinesRemote,
   fillActiveIngredientsBatch,
   forceReloadRemoteInventory,
   batchAssignMedicineImages
@@ -23,7 +25,7 @@ import { detectDuplicateMedicines } from '../utils/deduplication';
 import { AdminMedicineCard } from './AdminMedicineCard';
 import { QuickImageModal } from './QuickImageModal';
 import { MedicineAlternativesModal } from './MedicineAlternativesModal';
-import { getMedicineImageUrl } from '../utils/medicineImage';
+import { getMedicineImageUrl, isPlaceholderOrGenericImage } from '../utils/medicineImage';
 import {
   getMedicineDepartment,
   getMedicineCategory,
@@ -58,7 +60,8 @@ import {
   Layers,
   Copy,
   Check,
-  ExternalLink
+  ExternalLink,
+  Download
 } from 'lucide-react';
 import { copyToClipboard, getGoogleImagesUrl } from '../utils/clipboard';
 
@@ -414,7 +417,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
     }
   };
 
-  const handleImportMedicines = (importedMeds: Medicine[], mode: 'merge' | 'replace') => {
+  const handleImportMedicines = async (
+    importedMeds: Medicine[],
+    mode: 'merge' | 'replace',
+    autoFillActive = false,
+    autoAssignImages = true
+  ) => {
     let updatedList: Medicine[];
 
     if (mode === 'replace') {
@@ -465,11 +473,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
           updatedList[matchIdx] = {
             ...old,
             ...newMed,
+            active: newMed.active || old.active || '',
             price: newMed.price > 0 ? newMed.price : old.price,
             price1: newMed.price1 > 0 ? newMed.price1 : old.price1,
             qty: newMed.qty !== undefined ? newMed.qty : old.qty,
             qty1: newMed.qty1 !== undefined ? newMed.qty1 : old.qty1,
-            img: old.img || newMed.img
+            img: !isPlaceholderOrGenericImage(old.img) ? old.img : newMed.img
           };
         } else {
           // Add as a distinct new medicine
@@ -485,13 +494,50 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
     onUpdateMedicines(updatedList);
     saveLocalInventory(updatedList);
 
-    // Sync imported medicines
-    importedMeds.slice(0, 100).forEach((med) => {
-      createMedicineRemote(med);
+    // Sync ALL imported medicines in chunks of 100 in background
+    bulkUpsertMedicinesRemote(importedMeds).catch((err) => {
+      console.warn('Background bulk sync warning:', err);
     });
 
     setStatusMessage(`تم استيراد ${importedMeds.length} صنف بنجاح! أصبح إجمالي المخزون الآن: ${updatedList.length} صنف ✅`);
     setTimeout(() => setStatusMessage(''), 7000);
+
+    if (autoFillActive) {
+      await runAutoFillActiveForList(updatedList, autoAssignImages);
+    } else if (autoAssignImages) {
+      const imgResult = await batchAssignMedicineImages(updatedList, undefined, true);
+      onUpdateMedicines(imgResult.updatedMeds);
+      saveLocalInventory(imgResult.updatedMeds);
+      setStatusMessage(`تم استيراد ${importedMeds.length} صنف وتعيين الصور التلقائية بنجاح! 🖼️✅`);
+      setTimeout(() => setStatusMessage(''), 6000);
+    }
+  };
+
+  const handleExportExcel = () => {
+    if (medicines.length === 0) {
+      alert('لا توجد أصناف في المخزون للتصدير حالياً.');
+      return;
+    }
+
+    const rows = medicines.map((m) => ({
+      'كود الصنف': m.code || '',
+      'الباركود': m.barcode || '',
+      'اسم الدواء': m.nameAr || m.name || '',
+      'الاسم الإنجليزي': m.nameEn || '',
+      'المادة الفعالة': m.active || '',
+      'الكمية (علبة)': m.qty1 ?? m.qty ?? 0,
+      'سعر الجمهور': m.price1 || m.price || 0,
+      'سعر الشريط': m.stripPrice || m.price2 || 0,
+      'الشركة المصنعة': m.manufacturer || '',
+      'رابط الصورة': m.img || ''
+    }));
+
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'مخزون_الصيدلية');
+    XLSX.writeFile(wb, `مخزون_صيدلية_هبه_${medicines.length}_صنف.xlsx`);
+    setStatusMessage(`تم تصدير ${medicines.length} صنف إلى ملف إكسيل بنجاح 📥✅`);
+    setTimeout(() => setStatusMessage(''), 4000);
   };
 
   const handleSaveDetailedMedicine = (updated: Medicine) => {
@@ -557,6 +603,101 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
     (m) => (!m.active || !m.active.trim()) && ((m.nameAr || m.name || '').replace(/[0-9.\s\-_/]/g, '').length >= 2)
   ).length;
 
+  const runAutoFillActiveForList = async (sourceList: Medicine[], alsoAssignImages = true) => {
+    const missingMeds = sourceList.filter(
+      (m) => (!m.active || !m.active.trim()) && ((m.nameAr || m.name || '').replace(/[0-9.\s\-_/]/g, '').length >= 2)
+    );
+
+    if (missingMeds.length === 0) {
+      if (alsoAssignImages) {
+        const imgRes = await batchAssignMedicineImages(sourceList, undefined, true);
+        onUpdateMedicines(imgRes.updatedMeds);
+        saveLocalInventory(imgRes.updatedMeds);
+      }
+      return;
+    }
+
+    setIsAutoFillingActive(true);
+    setAutoFillProgress({ current: 0, total: missingMeds.length });
+
+    try {
+      const BATCH_SIZE = 80;
+      let updatedTotal = 0;
+      let currentList = [...sourceList];
+      const modifiedMeds: Medicine[] = [];
+
+      for (let i = 0; i < missingMeds.length; i += BATCH_SIZE) {
+        const batch = missingMeds.slice(i, i + BATCH_SIZE);
+        let results: { id: string; active: string; form?: string; nameEn?: string }[] = [];
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            results = await fillActiveIngredientsBatch(batch);
+            if (results.length > 0) break;
+          } catch (err) {
+            if (attempt === 1) throw err;
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+        }
+
+        if (Array.isArray(results) && results.length > 0) {
+          const map = new Map(results.map((r) => [String(r.id), r]));
+
+          currentList = currentList.map((med) => {
+            const found = map.get(String(med.id));
+            if (found && found.active && found.active.trim()) {
+              const enriched: Medicine = {
+                ...med,
+                active: found.active.trim(),
+                dose: med.dose || found.form?.trim() || undefined,
+                nameEn: med.nameEn || found.nameEn?.trim() || ''
+              };
+              const smart = detectSmartDepartmentAndCategory(enriched);
+              const updatedMed: Medicine = {
+                ...enriched,
+                department: med.department || smart.department,
+                category: med.category || smart.category,
+                img: alsoAssignImages ? getMedicineImageUrl(enriched, true) : med.img
+              };
+              modifiedMeds.push(updatedMed);
+              updatedTotal++;
+              return updatedMed;
+            }
+            return med;
+          });
+
+          onUpdateMedicines(currentList);
+          saveLocalInventory(currentList);
+        }
+
+        setAutoFillProgress({
+          current: Math.min(i + BATCH_SIZE, missingMeds.length),
+          total: missingMeds.length
+        });
+
+        if (i + BATCH_SIZE < missingMeds.length) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+
+      if (modifiedMeds.length > 0) {
+        bulkUpsertMedicinesRemote(modifiedMeds).catch((err) => {
+          console.warn('Bulk sync after active fill warning:', err);
+        });
+      }
+
+      setStatusMessage(`تم بنجاح إدخال المواد الفعالة وتعيين الصور لـ ${updatedTotal} صنف بالذكاء الاصطناعي وحفظها! ✨💊🖼️`);
+      setTimeout(() => setStatusMessage(''), 7000);
+    } catch (err: any) {
+      console.error('Error auto-filling active ingredients:', err);
+      setStatusMessage(`تنبيه: ${err?.message || 'حدث خطأ أثناء الاتصال بخدمة الذكاء الاصطناعي.'}`);
+      setTimeout(() => setStatusMessage(''), 8000);
+    } finally {
+      setIsAutoFillingActive(false);
+      setAutoFillProgress(null);
+    }
+  };
+
   const handleAutoFillActiveIngredients = async () => {
     const missingMeds = medicines.filter(
       (m) => (!m.active || !m.active.trim()) && ((m.nameAr || m.name || '').replace(/[0-9.\s\-_/]/g, '').length >= 2)
@@ -575,51 +716,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
       return;
     }
 
-    setIsAutoFillingActive(true);
-    setAutoFillProgress({ current: 0, total: missingMeds.length });
-
-    try {
-      const BATCH_SIZE = 25;
-      let updatedTotal = 0;
-      let currentList = [...medicines];
-
-      for (let i = 0; i < missingMeds.length; i += BATCH_SIZE) {
-        const batch = missingMeds.slice(i, i + BATCH_SIZE);
-        const results = await fillActiveIngredientsBatch(batch);
-
-        if (Array.isArray(results) && results.length > 0) {
-          const map = new Map(results.map((r) => [String(r.id), r.active]));
-
-          currentList = currentList.map((med) => {
-            const foundActive = map.get(String(med.id));
-            if (foundActive && foundActive.trim()) {
-              const updatedMed = { ...med, active: foundActive.trim() };
-              updateMedicineRemote(updatedMed);
-              updatedTotal++;
-              return updatedMed;
-            }
-            return med;
-          });
-
-          onUpdateMedicines(currentList);
-          saveLocalInventory(currentList);
-        }
-
-        setAutoFillProgress({
-          current: Math.min(i + BATCH_SIZE, missingMeds.length),
-          total: missingMeds.length
-        });
-      }
-
-      setStatusMessage(`تم بنجاح إدخال المواد الفعالة لـ ${updatedTotal} دواء بالذكاء الاصطناعي الصيدلاني وحفظها! ✨💊`);
-      setTimeout(() => setStatusMessage(''), 6000);
-    } catch (err: any) {
-      console.error('Error auto-filling active ingredients:', err);
-      alert('حدث خطأ أثناء الاتصال بخدمة الذكاء الاصطناعي: ' + (err.message || ''));
-    } finally {
-      setIsAutoFillingActive(false);
-      setAutoFillProgress(null);
-    }
+    await runAutoFillActiveForList(medicines);
   };
 
   const handleSyncCloud = async () => {
@@ -872,6 +969,18 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
                 >
                   <FileSpreadsheet className="w-5 h-5 text-[#fcd34d]" />
                   <span>استيراد من Excel 📊</span>
+                </button>
+
+                {/* Export to Excel Button */}
+                <button
+                  type="button"
+                  onClick={handleExportExcel}
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl font-black text-xs sm:text-sm shadow-sm transition-all cursor-pointer active:scale-95 bg-[#0f766e] hover:bg-[#115e59] text-white"
+                  style={{ backgroundColor: '#0f766e', color: '#ffffff' }}
+                  title="تحميل شيت إكسيل بجميع الأصناف والمواد الفعالة الحالية"
+                >
+                  <Download className="w-4 h-4 text-[#99f6e4]" />
+                  <span>تصدير Excel 📥</span>
                 </button>
                 <button
                   type="button"

@@ -162,6 +162,19 @@ export const Header: React.FC<HeaderProps> = ({
                 {cartCount}
               </span>
             </button>
+
+            {/* Direct Admin Portal Button */}
+            {onOpenAdmin && (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="flex items-center gap-1.5 bg-[#f20c69] hover:bg-[#d8085b] text-white px-3 py-2 rounded-xl text-xs font-bold shadow-sm transition-all cursor-pointer whitespace-nowrap shrink-0"
+                title="الدخول المباشر إلى لوحة تحكم إدارة الصيدلية"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span className="hidden md:inline">الإدارة</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

@@ -1,7 +1,8 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import { Medicine } from '../types';
-import { getMedicineImageUrl } from '../utils/medicineImage';
+import { getMedicineImageUrl, MedicineThumbnail } from '../utils/medicineImage';
+import { fillActiveIngredientsBatch } from '../services/api';
 import {
   FileSpreadsheet,
   Upload,
@@ -10,15 +11,20 @@ import {
   Download,
   X,
   FileText,
-  RefreshCw,
   Layers,
-  ArrowRight
+  Sparkles,
+  Loader2
 } from 'lucide-react';
 
 interface ExcelImportModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onImportMedicines: (importedMeds: Medicine[], mode: 'merge' | 'replace') => void;
+  onImportMedicines: (
+    importedMeds: Medicine[],
+    mode: 'merge' | 'replace',
+    autoFillActive?: boolean,
+    autoAssignImages?: boolean
+  ) => void;
   existingCount: number;
 }
 
@@ -53,15 +59,140 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
     stripPrice: ''
   });
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
+  const [autoFillActiveOnImport, setAutoFillActiveOnImport] = useState(true);
+  const [autoAssignImagesOnImport, setAutoAssignImagesOnImport] = useState(true);
+  const [isEnrichingSheet, setIsEnrichingSheet] = useState(false);
+  const [enrichProgress, setEnrichProgress] = useState<{ current: number; total: number; updated: number } | null>(null);
+  const [enrichSuccessMsg, setEnrichSuccessMsg] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [step, setStep] = useState<'upload' | 'mapping' | 'preview'>('upload');
+  const [previewEnrichment, setPreviewEnrichment] = useState<
+    Record<string, { active: string; form?: string; nameEn?: string; img: string }>
+  >({});
+  const [isEnrichingPreview, setIsEnrichingPreview] = useState(false);
+  const lastPreviewSignatureRef = useRef<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const NON_NAME_TOKENS = useMemo(
+    () =>
+      new Set([
+        'علبة', 'شريط', 'زجاجة', 'امبول', 'أمبول', 'كيس', 'اكياس', 'أكياس',
+        'قرص', 'اقراص', 'أقراص', 'كبسول', 'كبسولة', 'كريم', 'مرهم', 'شراب', 'قطرة',
+        'وحدة', 'الوحدة', 'المادة الفعالة', 'الماده الفعاله', 'اسم الدواء', 'اسم الصنف',
+        'الكمية', 'الرصيد', 'السعر', 'سعر الجمهور', 'سعر الشريط', 'الباركود', 'كود', 'الشركة'
+      ]),
+    []
+  );
+
+  const previewCandidateMeds = useMemo(() => {
+    if (!isOpen || step !== 'mapping' || !columnMapping.name || rawRows.length === 0) return [];
+    const results: Medicine[] = [];
+    for (let idx = 0; idx < rawRows.length && results.length < 5; idx++) {
+      const row = rawRows[idx];
+      let nameVal = String(row[columnMapping.name] || '').trim();
+      if (NON_NAME_TOKENS.has(nameVal)) nameVal = '';
+      if (!nameVal) {
+        for (const h of headers) {
+          if (h === columnMapping.qty || h === columnMapping.price || h === columnMapping.barcode) continue;
+          const candidate = String(row[h] || '').trim();
+          if (
+            candidate &&
+            isNaN(Number(candidate)) &&
+            candidate.length >= 2 &&
+            !NON_NAME_TOKENS.has(candidate) &&
+            !candidate.startsWith('http') &&
+            candidate !== 'null' &&
+            candidate !== 'undefined'
+          ) {
+            nameVal = candidate;
+            break;
+          }
+        }
+      }
+      if (!nameVal) continue;
+      const activeVal = columnMapping.active ? String(row[columnMapping.active] || '').trim() : '';
+      const alphaOnly = nameVal.replace(/[0-9.\s\-_/]/g, '');
+      if (alphaOnly.length < 2) continue;
+
+      results.push({
+        id: `preview_${idx}`,
+        name: nameVal,
+        nameAr: nameVal,
+        nameEn: /[a-zA-Z]/.test(nameVal) && !/[\u0600-\u06FF]/.test(nameVal) ? nameVal : '',
+        active: activeVal,
+        manufacturer: columnMapping.company ? String(row[columnMapping.company] || '').trim() : '',
+        price: 0,
+        qty: 5,
+        qty1: 5,
+        qty2: 0,
+        price1: 0,
+        price2: 0,
+        unit1: 'علبة',
+        unit2: 'شريط'
+      });
+    }
+    return results;
+  }, [isOpen, step, columnMapping.name, columnMapping.active, columnMapping.qty, columnMapping.price, columnMapping.barcode, columnMapping.company, rawRows, headers, NON_NAME_TOKENS]);
+
+  // Auto-enrich the first 5 preview items with live AI active ingredients & dosage-form images
+  useEffect(() => {
+    if (!isOpen || step !== 'mapping' || previewCandidateMeds.length === 0) {
+      return;
+    }
+
+    const targets = previewCandidateMeds.filter((m) => !m.active || !m.active.trim());
+    if (targets.length === 0) return;
+
+    const sig = `${columnMapping.name}|${columnMapping.active}|${targets.map((t) => t.name).join('|')}`;
+    if (lastPreviewSignatureRef.current === sig) return;
+    lastPreviewSignatureRef.current = sig;
+
+    let cancelled = false;
+    setIsEnrichingPreview(true);
+
+    fillActiveIngredientsBatch(targets)
+      .then((results) => {
+        if (cancelled || !Array.isArray(results)) return;
+        const resultMap = new Map(results.map((r) => [String(r.id), r]));
+        const nextMap: Record<string, { active: string; form?: string; nameEn?: string; img: string }> = {};
+
+        targets.forEach((m) => {
+          const found = resultMap.get(String(m.id));
+          if (found?.active?.trim()) {
+            const enrichedMed: Medicine = {
+              ...m,
+              active: found.active.trim(),
+              dose: m.dose || found.form?.trim() || undefined,
+              nameEn: m.nameEn || found.nameEn?.trim() || ''
+            };
+            nextMap[m.name] = {
+              active: enrichedMed.active,
+              form: enrichedMed.dose,
+              nameEn: enrichedMed.nameEn,
+              img: getMedicineImageUrl(enrichedMed, true)
+            };
+          }
+        });
+
+        if (Object.keys(nextMap).length > 0) {
+          setPreviewEnrichment((prev) => ({ ...prev, ...nextMap }));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setIsEnrichingPreview(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, step, columnMapping.name, columnMapping.active, previewCandidateMeds]);
 
   if (!isOpen) return null;
 
   // Smart detect column headers based on common Egyptian pharmacy software (Pharmacy, Yosr, Matrix, etc.)
-  const detectColumns = (cols: string[]) => {
+  const detectColumns = (cols: string[], sampleRows: any[] = []) => {
     const mapping: ColumnMapping = {
       name: '',
       price: '',
@@ -74,24 +205,34 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
     };
 
     const normCol = (c: string) =>
-      c.toLowerCase().replace(/[\s_\-\/]/g, '').trim();
+      c
+        .toLowerCase()
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/ى/g, 'ي')
+        .replace(/[\s_\-\/]/g, '')
+        .trim();
 
     cols.forEach((col) => {
       const n = normCol(col);
 
+      // Active ingredient detection (check BEFORE name so "اسم المادة الفعالة" goes to active, not name!)
+      if (!mapping.active && (n.includes('ماده') || n.includes('فعال') || n.includes('active') || n.includes('generic') || n.includes('composition') || n.includes('scientific'))) {
+        mapping.active = col;
+      }
       // Name detection
-      if (!mapping.name && (n.includes('اسم') || n.includes('صنف') || n.includes('دواء') || n.includes('name') || n.includes('item') || n.includes('trade') || n.includes('descr') || n.includes('product'))) {
+      else if (!mapping.name && (n.includes('اسم') || n.includes('صنف') || n.includes('دواء') || n.includes('name') || n.includes('item') || n.includes('trade') || n.includes('descr') || n.includes('product'))) {
         mapping.name = col;
+      }
+      // Strip price
+      else if (!mapping.stripPrice && (n.includes('سعرشريط') || (n.includes('شريط') && n.includes('سعر')) || n.includes('stripprice'))) {
+        mapping.stripPrice = col;
       }
       // Price detection (سعر الجمهور / سعر البيع)
       else if (!mapping.price && (n.includes('سعر') || n.includes('جمهور') || n.includes('بيع') || n.includes('price') || n.includes('rate') || n.includes('cost'))) {
         if (!n.includes('شريط') && !n.includes('strip')) {
           mapping.price = col;
         }
-      }
-      // Strip price
-      else if (!mapping.stripPrice && (n.includes('سعرشريط') || n.includes('سعر_شريط') || (n.includes('شريط') && n.includes('سعر')) || n.includes('stripprice'))) {
-        mapping.stripPrice = col;
       }
       // Quantity / Stock detection
       else if (!mapping.qty && (n.includes('كمي') || n.includes('رصيد') || n.includes('مخزن') || n.includes('عدد') || n.includes('qty') || n.includes('stock') || n.includes('balance') || n.includes('count'))) {
@@ -100,16 +241,12 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
         }
       }
       // Barcode detection (ONLY true barcode keywords - NEVER 'شريط')
-      else if (!mapping.barcode && (n.includes('باركود') || n.includes('barcode') || n.includes('upc') || n.includes('ean') || n.includes('bar_code'))) {
+      else if (!mapping.barcode && (n.includes('باركود') || n.includes('barcode') || n.includes('upc') || n.includes('ean'))) {
         mapping.barcode = col;
       }
       // Code detection
-      else if (!mapping.code && (n.includes('كود') || n.includes('code') || n.includes('id') || n.includes('رقم_الصنف') || n.includes('item_no'))) {
+      else if (!mapping.code && (n.includes('كود') || n.includes('code') || n === 'id' || n.includes('رقمصنف') || n.includes('itemno'))) {
         mapping.code = col;
-      }
-      // Active ingredient detection
-      else if (!mapping.active && (n.includes('ماده') || n.includes('فعال') || n.includes('active') || n.includes('generic') || n.includes('composition'))) {
-        mapping.active = col;
       }
       // Company / Manufacturer
       else if (!mapping.company && (n.includes('شرك') || n.includes('مصنع') || n.includes('company') || n.includes('manufact') || n.includes('supplier'))) {
@@ -117,9 +254,43 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
       }
     });
 
-    // Fallbacks if not auto-detected
-    if (!mapping.name && cols.length > 0) mapping.name = cols[0];
-    if (!mapping.price && cols.length > 1) mapping.price = cols[1];
+    // Smart fallback for Name column if header text was ambiguous
+    if (!mapping.name && cols.length > 0) {
+      const usedCols = new Set(Object.values(mapping).filter(Boolean));
+      const candidate = cols.find((col) => {
+        if (usedCols.has(col)) return false;
+        const n = normCol(col);
+        if (n.includes('وحد') || n.includes('unit') || n.includes('ملاحظ') || n.includes('note')) return false;
+        // Prefer columns whose sample rows contain non-numeric medicine names (not unit words like علبة/شريط)
+        const samples = sampleRows.slice(0, 8).map((r) => String(r[col] || '').trim()).filter(Boolean);
+        return samples.some((v) => isNaN(Number(v)) && v.length > 3 && !NON_NAME_TOKENS.has(v));
+      });
+      mapping.name = candidate || cols.find((c) => !usedCols.has(c)) || cols[0];
+    }
+
+    // Only auto-fallback Price if there is a clear numeric non-quantity unused column
+    if (!mapping.price) {
+      const usedCols = new Set(Object.values(mapping).filter(Boolean));
+      const unusedCol = cols.find((c) => {
+        if (usedCols.has(c)) return false;
+        const n = normCol(c);
+        return (
+          !n.includes('كمي') &&
+          !n.includes('qty') &&
+          !n.includes('stock') &&
+          !n.includes('رصيد') &&
+          !n.includes('وحد') &&
+          !n.includes('unit')
+        );
+      });
+      if (unusedCol && sampleRows.length > 0) {
+        const samples = sampleRows.slice(0, 8).map((r) => String(r[unusedCol] || '').trim()).filter(Boolean);
+        const looksNumeric = samples.length > 0 && samples.every((v) => !isNaN(Number(v.replace(/[^0-9.]/g, ''))) && /[0-9]/.test(v));
+        if (looksNumeric) {
+          mapping.price = unusedCol;
+        }
+      }
+    }
 
     setColumnMapping(mapping);
   };
@@ -139,6 +310,9 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
 
   const processSelectedFile = (selectedFile: File) => {
     setErrorMsg('');
+    setEnrichSuccessMsg('');
+    setPreviewEnrichment({});
+    lastPreviewSignatureRef.current = '';
     setFile(selectedFile);
     setIsProcessing(true);
 
@@ -153,18 +327,113 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
         }
 
         const worksheet = workbook.Sheets[sheetName];
-        const json: any[] = XLSX.utils.sheet_to_json(worksheet, { defval: '' });
+        const matrix: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
 
-        if (!json || json.length === 0) {
+        if (!matrix || matrix.length === 0) {
           throw new Error('شيت الإكسيل فارغ ولا يحتوي على صفوف بيانات.');
         }
 
-        const firstRow = json[0];
-        const extractedHeaders = Object.keys(firstRow);
+        // Scan first 20 rows to locate the true header row (handles title banners / blank top rows / merged headers)
+        const headerKeywords = [
+          'اسم', 'صنف', 'دواء', 'كمي', 'رصيد', 'مخزن', 'سعر', 'باركود', 'كود',
+          'فعال', 'ماده', 'مادة', 'وحد', 'شرك', 'جمهور',
+          'name', 'item', 'qty', 'stock', 'price', 'active', 'barcode', 'code', 'unit', 'product'
+        ];
+        const normalizeText = (v: any) =>
+          String(v ?? '')
+            .toLowerCase()
+            .replace(/[أإآ]/g, 'ا')
+            .replace(/ة/g, 'ه')
+            .replace(/ى/g, 'ي')
+            .trim();
+
+        let bestHeaderRowIdx = 0;
+        let bestScore = -1;
+        const scanLimit = Math.min(matrix.length, 20);
+
+        for (let r = 0; r < scanLimit; r++) {
+          const row = matrix[r] || [];
+          const nonEmptyCells = row.filter((c) => String(c ?? '').trim().length > 0);
+          if (nonEmptyCells.length === 0) continue;
+
+          let score = nonEmptyCells.length;
+          let keywordHits = 0;
+          for (const cell of nonEmptyCells) {
+            const txt = normalizeText(cell);
+            if (!txt) continue;
+            if (headerKeywords.some((kw) => txt.includes(kw))) {
+              keywordHits++;
+              score += 15;
+            }
+            // Pure numbers are unlikely to be headers
+            if (!isNaN(Number(txt))) {
+              score -= 2;
+            }
+          }
+
+          // Prefer rows with at least 2 columns or a header keyword hit
+          if (keywordHits > 0 || nonEmptyCells.length >= 2) {
+            if (score > bestScore) {
+              bestScore = score;
+              bestHeaderRowIdx = r;
+            }
+          }
+        }
+
+        const headerRow = matrix[bestHeaderRowIdx] || [];
+        const dataMatrix = matrix.slice(bestHeaderRowIdx + 1);
+
+        // Determine max column count across header and data
+        const maxCols = Math.max(
+          headerRow.length,
+          ...dataMatrix.slice(0, 50).map((r) => (r ? r.length : 0))
+        );
+
+        // Keep only columns that actually have a header OR data below
+        const activeColIndices: number[] = [];
+        const extractedHeaders: string[] = [];
+        const seenHeaders = new Map<string, number>();
+
+        for (let c = 0; c < maxCols; c++) {
+          const rawHeader = String(headerRow[c] ?? '').trim();
+          const hasDataBelow = dataMatrix.some((r) => r && String(r[c] ?? '').trim().length > 0);
+
+          if (!rawHeader && !hasDataBelow) continue;
+
+          let colTitle = rawHeader || `عمود_${c + 1}`;
+          const count = seenHeaders.get(colTitle) || 0;
+          seenHeaders.set(colTitle, count + 1);
+          if (count > 0) {
+            colTitle = `${colTitle} (${count + 1})`;
+          }
+
+          activeColIndices.push(c);
+          extractedHeaders.push(colTitle);
+        }
+
+        // Convert rows below header into clean objects
+        const json: any[] = [];
+        for (const row of dataMatrix) {
+          if (!row) continue;
+          const obj: Record<string, any> = {};
+          let hasAnyValue = false;
+          activeColIndices.forEach((colIdx, i) => {
+            const val = row[colIdx] ?? '';
+            if (String(val).trim().length > 0) hasAnyValue = true;
+            obj[extractedHeaders[i]] = val;
+          });
+          if (hasAnyValue) {
+            json.push(obj);
+          }
+        }
+
+        if (json.length === 0) {
+          throw new Error('شيت الإكسيل لا يحتوي على صفوف بيانات صالحة بعد صف العناوين.');
+        }
 
         setHeaders(extractedHeaders);
         setRawRows(json);
-        detectColumns(extractedHeaders);
+        detectColumns(extractedHeaders, json);
         setStep('mapping');
       } catch (err: any) {
         console.error('Excel parse error:', err);
@@ -186,22 +455,34 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
   const getMappedMedicines = (): Medicine[] => {
     return rawRows
       .map((row, idx) => {
-        // 1. Medicine Name detection with multi-column fallback
+        // 1. Medicine Name detection with multi-column fallback (skip unit/header tokens)
         let nameVal = String(row[columnMapping.name] || '').trim();
+        if (NON_NAME_TOKENS.has(nameVal)) {
+          nameVal = '';
+        }
         if (!nameVal) {
           // If the mapped column was empty for this specific row, search other columns
           for (const h of headers) {
+            if (h === columnMapping.qty || h === columnMapping.price || h === columnMapping.barcode) continue;
             const candidate = String(row[h] || '').trim();
-            if (candidate && isNaN(Number(candidate)) && candidate.length >= 2 && !candidate.startsWith('http') && candidate !== 'null' && candidate !== 'undefined') {
+            if (
+              candidate &&
+              isNaN(Number(candidate)) &&
+              candidate.length >= 2 &&
+              !NON_NAME_TOKENS.has(candidate) &&
+              !candidate.startsWith('http') &&
+              candidate !== 'null' &&
+              candidate !== 'undefined'
+            ) {
               nameVal = candidate;
               break;
             }
           }
         }
-        if (!nameVal) return null; // Skip only empty spacer or blank footer rows
+        if (!nameVal) return null; // Skip only empty spacer, unit-only, or subheader rows
 
-        // 2. Price parsing
-        const rawPriceStr = String(row[columnMapping.price] || '0');
+        // 2. Price parsing (optional - defaults to 0 if no price column)
+        const rawPriceStr = columnMapping.price ? String(row[columnMapping.price] || '0') : '0';
         const priceNum = parseFloat(rawPriceStr.replace(/[^0-9.]/g, '')) || 0;
 
         // 3. Stock/Quantity (default to 5 if empty or not provided)
@@ -287,7 +568,23 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
           boxPrice: priceNum
         };
 
-        medItem.img = getMedicineImageUrl(medItem);
+        const explicitImg = String(row['رابط الصورة'] || '').trim();
+        const explicitDose = String(row['الشكل الصيدلاني'] || '').trim();
+        const cached = previewEnrichment[nameVal];
+        if (!medItem.active && cached?.active) {
+          medItem.active = cached.active;
+        }
+        if (explicitDose) {
+          medItem.dose = explicitDose;
+        } else if (!medItem.dose && cached?.form) {
+          medItem.dose = cached.form;
+        }
+        if (!medItem.nameEn && cached?.nameEn) {
+          medItem.nameEn = cached.nameEn;
+        }
+        medItem.img = explicitImg && explicitImg.startsWith('http')
+          ? explicitImg
+          : (cached?.img || getMedicineImageUrl(medItem, true));
         return medItem;
       })
       .filter(Boolean) as Medicine[];
@@ -300,8 +597,169 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
       return;
     }
 
-    onImportMedicines(medicinesToImport, importMode);
+    onImportMedicines(
+      medicinesToImport,
+      importMode,
+      autoFillActiveOnImport,
+      autoAssignImagesOnImport
+    );
     onClose();
+  };
+
+  // Enrich the uploaded Excel rows with Active Ingredients via AI and download ready .xlsx
+  const handleEnrichAndDownloadSheet = async () => {
+    if (!columnMapping.name || rawRows.length === 0 || isEnrichingSheet) return;
+    setErrorMsg('');
+    setEnrichSuccessMsg('');
+
+    const activeColName = columnMapping.active || 'المادة الفعالة';
+    const updatedRows = rawRows.map((r) => ({ ...r }));
+
+    // Identify rows needing active ingredient
+    const targets: { rowIdx: number; med: Medicine }[] = [];
+    updatedRows.forEach((row, idx) => {
+      let nameVal = String(row[columnMapping.name] || '').trim();
+      if (!nameVal) {
+        for (const h of headers) {
+          const candidate = String(row[h] || '').trim();
+          if (candidate && isNaN(Number(candidate)) && candidate.length >= 2) {
+            nameVal = candidate;
+            break;
+          }
+        }
+      }
+      if (!nameVal) return;
+
+      const existingActive = columnMapping.active ? String(row[columnMapping.active] || '').trim() : '';
+      if (existingActive) return;
+
+      const alphaOnly = nameVal.replace(/[0-9.\s\-_/]/g, '');
+      if (alphaOnly.length < 2) return;
+
+      targets.push({
+        rowIdx: idx,
+        med: {
+          id: `row_${idx}`,
+          name: nameVal,
+          nameAr: nameVal,
+          nameEn: /[a-zA-Z]/.test(nameVal) && !/[\u0600-\u06FF]/.test(nameVal) ? nameVal : '',
+          active: '',
+          manufacturer: columnMapping.company ? String(row[columnMapping.company] || '').trim() : '',
+          price: 0,
+          qty: 0,
+          qty1: 0,
+          qty2: 0,
+          price1: 0,
+          price2: 0,
+          unit1: 'علبة',
+          unit2: 'شريط'
+        }
+      });
+    });
+
+    if (targets.length === 0) {
+      // Just export with existing columns
+      const ws = XLSX.utils.json_to_sheet(updatedRows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'الأدوية_بالمواد_الفعالة');
+      XLSX.writeFile(wb, 'شيت_الأدوية_بالمواد_الفعالة.xlsx');
+      setEnrichSuccessMsg('المواد الفعالة مكتملة بالفعل وتم تحميل الشيت! ✅');
+      return;
+    }
+
+    setIsEnrichingSheet(true);
+    setEnrichProgress({ current: 0, total: targets.length, updated: 0 });
+
+    let filledCount = 0;
+    const BATCH_SIZE = 80;
+
+    try {
+      for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+        const batch = targets.slice(i, i + BATCH_SIZE);
+        let results: { id: string; active: string; form?: string; nameEn?: string }[] = [];
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            results = await fillActiveIngredientsBatch(batch.map((t) => t.med));
+            if (results.length > 0) break;
+          } catch (err) {
+            if (attempt === 1) throw err;
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+        }
+
+        const resultMap = new Map(results.map((r) => [String(r.id), r]));
+        batch.forEach((t) => {
+          const found = resultMap.get(String(t.med.id));
+          const activeText = found?.active?.trim() || '';
+          const formText = found?.form?.trim() || '';
+          const enText = found?.nameEn?.trim() || t.med.nameEn || '';
+
+          if (activeText) {
+            updatedRows[t.rowIdx][activeColName] = activeText;
+            filledCount++;
+          } else if (updatedRows[t.rowIdx][activeColName] === undefined) {
+            updatedRows[t.rowIdx][activeColName] = '';
+          }
+
+          if (formText) {
+            updatedRows[t.rowIdx]['الشكل الصيدلاني'] = formText;
+          }
+
+          updatedRows[t.rowIdx]['رابط الصورة'] = getMedicineImageUrl(
+            {
+              ...t.med,
+              active: activeText || t.med.active,
+              nameEn: enText,
+              dose: formText || t.med.dose
+            },
+            true
+          );
+        });
+
+        setEnrichProgress({
+          current: Math.min(i + BATCH_SIZE, targets.length),
+          total: targets.length,
+          updated: filledCount
+        });
+
+        if (i + BATCH_SIZE < targets.length) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+
+      // Ensure every remaining row also has its image link populated
+      updatedRows.forEach((row) => {
+        if (!row['رابط الصورة']) {
+          const nameVal = String(row[columnMapping.name] || '').trim();
+          const activeVal = String(row[activeColName] || '').trim();
+          row['رابط الصورة'] = getMedicineImageUrl({ name: nameVal, active: activeVal }, true);
+        }
+      });
+
+      // Update modal state with enriched rows & active column
+      setRawRows(updatedRows);
+      if (!headers.includes(activeColName)) {
+        setHeaders((prev) => [...prev, activeColName]);
+      }
+      setColumnMapping((prev) => ({ ...prev, active: activeColName }));
+      setAutoFillActiveOnImport(false);
+
+      // Export enriched Excel file immediately
+      const ws = XLSX.utils.json_to_sheet(updatedRows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'الأدوية_بالمواد_الفعالة_والصور');
+      XLSX.writeFile(wb, 'شيت_الأدوية_بالمواد_الفعالة_والصور.xlsx');
+
+      setEnrichSuccessMsg(
+        `تم استخراج المواد الفعالة وتعيين الصور لـ ${filledCount} صنف وتحميل الشيت الجديد جاهزاً! 🎉 يمكنك الآن الضغط على "تأكيد استيراد" لرفعه مباشرة للموقع.`
+      );
+    } catch (err: any) {
+      setErrorMsg('حدث خطأ أثناء استخراج المواد الفعالة والصور: ' + (err.message || 'حاول مرة أخرى'));
+    } finally {
+      setIsEnrichingSheet(false);
+      setEnrichProgress(null);
+    }
   };
 
   // Download a sample pre-formatted Excel template for the user
@@ -503,14 +961,14 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                   {/* Price column */}
                   <div>
                     <label className="block text-[11px] font-bold text-gray-700 mb-1">
-                      عمود السعر (سعر الجمهور) <span className="text-rose-500">*</span>
+                      عمود السعر (سعر الجمهور)
                     </label>
                     <select
                       value={columnMapping.price}
                       onChange={(e) => setColumnMapping({ ...columnMapping, price: e.target.value })}
                       className="w-full text-xs border border-gray-300 rounded-xl px-2.5 py-2 bg-white outline-none focus:border-emerald-500 font-bold"
                     >
-                      <option value="">-- اختر عمود السعر --</option>
+                      <option value="">-- اختياري (بدون عمود سعر = 0 ج.م) --</option>
                       {headers.map((h) => (
                         <option key={h} value={h}>
                           {h}
@@ -597,6 +1055,90 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                 </div>
               </div>
 
+              {/* AI Active Ingredients Enrichment Panel */}
+              <div className="border-2 border-indigo-200 rounded-2xl p-4 bg-gradient-to-l from-indigo-50/80 to-purple-50/60 space-y-3">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center flex-shrink-0 mt-0.5">
+                      <Sparkles className="w-5 h-5 text-yellow-300" />
+                    </div>
+                    <div>
+                      <h4 className="text-xs sm:text-sm font-black text-indigo-950">
+                        البحث التلقائي عن المواد الفعالة والصور ({rawRows.length} صنف)
+                      </h4>
+                      <p className="text-[11px] text-indigo-800/80 mt-0.5">
+                        سيقوم الموقع تلقائياً بالبحث عن المادة الفعالة العلمية والصور المناسبة لكل صنف بمجرد رفع الشيت، أو يمكنك تجهيز وتحميل الشيت مكتمل الآن.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleEnrichAndDownloadSheet}
+                    disabled={!columnMapping.name || isEnrichingSheet}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm transition-all cursor-pointer disabled:opacity-50 flex-shrink-0"
+                  >
+                    {isEnrichingSheet ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Download className="w-4 h-4" />
+                    )}
+                    <span>
+                      {isEnrichingSheet
+                        ? 'جاري جلب المواد الفعالة والصور...'
+                        : 'ملء المواد الفعالة والصور وتحميل الشيت (.xlsx) ✨'}
+                    </span>
+                  </button>
+                </div>
+
+                {isEnrichingSheet && enrichProgress && (
+                  <div className="bg-white border border-indigo-200 rounded-xl p-3 space-y-2">
+                    <div className="flex items-center justify-between text-xs font-bold text-indigo-900">
+                      <span>
+                        جاري تحليل الأصناف: {enrichProgress.current} / {enrichProgress.total} (تم ملء {enrichProgress.updated})
+                      </span>
+                      <span>{Math.round((enrichProgress.current / enrichProgress.total) * 100)}%</span>
+                    </div>
+                    <div className="w-full h-2.5 bg-indigo-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-600 transition-all duration-300"
+                        style={{ width: `${Math.round((enrichProgress.current / enrichProgress.total) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {enrichSuccessMsg && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-bold text-emerald-800 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+                    <span>{enrichSuccessMsg}</span>
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2.5 cursor-pointer text-xs bg-white/80 p-2.5 rounded-xl border border-indigo-100">
+                  <input
+                    type="checkbox"
+                    checked={autoFillActiveOnImport}
+                    onChange={(e) => setAutoFillActiveOnImport(e.target.checked)}
+                    className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span className="font-bold text-indigo-950">
+                    البحث عن المواد الفعالة الناقصة وتعبئتها تلقائياً فور الاستيراد ✨
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2.5 cursor-pointer text-xs bg-white/80 p-2.5 rounded-xl border border-indigo-100">
+                  <input
+                    type="checkbox"
+                    checked={autoAssignImagesOnImport}
+                    onChange={(e) => setAutoAssignImagesOnImport(e.target.checked)}
+                    className="w-4 h-4 rounded text-sky-600 focus:ring-sky-500"
+                  />
+                  <span className="font-bold text-sky-950">
+                    البحث وتعيين صور الأصناف تلقائياً حسب اسم الدواء والشكل الصيدلاني فور الاستيراد 🖼️
+                  </span>
+                </label>
+              </div>
+
               {/* Import Mode Options */}
               <div className="border border-gray-200 rounded-2xl p-4 bg-white">
                 <h4 className="text-xs font-bold text-gray-800 mb-2">طريقة تطبيق البيانات:</h4>
@@ -651,6 +1193,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                   <table className="w-full text-right text-xs">
                     <thead className="bg-gray-100 border-b border-gray-200 text-gray-600 font-bold">
                       <tr>
+                        <th className="p-2">الصورة</th>
                         <th className="p-2">اسم الدواء</th>
                         <th className="p-2">السعر</th>
                         <th className="p-2">الرصيد</th>
@@ -661,10 +1204,33 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                     <tbody className="divide-y divide-gray-100">
                       {previewMedicines.map((m, i) => (
                         <tr key={i} className="hover:bg-gray-50">
-                          <td className="p-2 font-bold text-gray-900">{m.name}</td>
+                          <td className="p-2">
+                            <MedicineThumbnail
+                              medicine={m}
+                              className="w-11 h-11 rounded-lg"
+                              showBadge={false}
+                            />
+                          </td>
+                          <td className="p-2 font-bold text-gray-900">
+                            <div>{m.name}</div>
+                            {m.dose && <span className="text-[10px] text-sky-700 font-semibold">{m.dose}</span>}
+                          </td>
                           <td className="p-2 text-emerald-700 font-bold">{m.price} ج.م</td>
                           <td className="p-2">{m.qty} علبة</td>
-                          <td className="p-2 text-gray-500 text-[11px]">{m.active || '—'}</td>
+                          <td className="p-2 text-[11px]">
+                            {m.active ? (
+                              <span className="text-indigo-800 font-bold bg-indigo-50 px-2 py-0.5 rounded-md inline-block">
+                                {m.active}
+                              </span>
+                            ) : isEnrichingPreview ? (
+                              <span className="inline-flex items-center gap-1 text-indigo-600 font-bold">
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                جاري البحث...
+                              </span>
+                            ) : (
+                              <span className="text-gray-500">سيتم ملؤها تلقائياً ✨</span>
+                            )}
+                          </td>
                           <td className="p-2 font-mono text-[11px] text-gray-400">{m.barcode || '—'}</td>
                         </tr>
                       ))}
@@ -690,9 +1256,9 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
             <button
               type="button"
               onClick={handleConfirmImport}
-              disabled={!columnMapping.name || !columnMapping.price}
+              disabled={!columnMapping.name}
               className={`flex items-center gap-2 px-6 py-2.5 rounded-xl text-white text-xs sm:text-sm font-black shadow-md transition-all cursor-pointer ${
-                !columnMapping.name || !columnMapping.price
+                !columnMapping.name
                   ? 'bg-gray-400 cursor-not-allowed'
                   : 'bg-emerald-600 hover:bg-emerald-700 active:scale-95'
               }`}

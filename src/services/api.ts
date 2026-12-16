@@ -25,7 +25,7 @@ import {
   MissingMedicineRequest,
   PrescriptionExtractedMedicine
 } from '../types';
-import { getMedicineImageUrl } from '../utils/medicineImage';
+import { getMedicineImageUrl, isPlaceholderOrGenericImage } from '../utils/medicineImage';
 import { smartMatchesMedicineQuery } from '../utils/medicalSearch';
 import { deduplicateMedicinesList } from '../utils/deduplication';
 
@@ -412,14 +412,21 @@ export async function fetchInventory(): Promise<{ medicines: Medicine[]; source:
   }
 
   try {
-    const rows = await apiCall(
-      OLD_SUPABASE_URL,
-      OLD_SUPABASE_KEY,
-      '/rest/v1/pharmacy_inventory?select=*&order=name_ar.asc&limit=1000',
-      { headers: { 'Cache-Control': 'no-cache' } }
-    );
+    const rows: any[] = [];
+    const PAGE_SIZE = 1000;
+    for (let offset = 0; offset < 10000; offset += PAGE_SIZE) {
+      const page = await apiCall(
+        OLD_SUPABASE_URL,
+        OLD_SUPABASE_KEY,
+        `/rest/v1/pharmacy_inventory?select=*&order=name_ar.asc&limit=${PAGE_SIZE}&offset=${offset}`,
+        { headers: { 'Cache-Control': 'no-cache' } }
+      );
+      if (!Array.isArray(page) || page.length === 0) break;
+      rows.push(...page);
+      if (page.length < PAGE_SIZE) break;
+    }
 
-    if (Array.isArray(rows) && rows.length > 0) {
+    if (rows.length > 0) {
       // Map remote rows, filter out deleted IDs and numeric-only invalid rows
       const mapped = rows
         .map((r) => mapRawMedicine(r))
@@ -458,6 +465,12 @@ export async function fetchInventory(): Promise<{ medicines: Medicine[]; source:
 
           // Prefer user-edited local active ingredient if present, otherwise take remote
           const activeToUse = (lm.active && lm.active.trim().length > 0) ? lm.active : (rm.active || '');
+          const imgToUse =
+            lm.img && lm.img.trim().length > 5 && !isPlaceholderOrGenericImage(lm.img)
+              ? lm.img
+              : rm.img && rm.img.trim().length > 5 && !isPlaceholderOrGenericImage(rm.img)
+              ? rm.img
+              : lm.img || rm.img || '';
 
           return {
             ...lm,
@@ -465,7 +478,8 @@ export async function fetchInventory(): Promise<{ medicines: Medicine[]; source:
             nameAr: (lm.nameAr && lm.nameAr.replace(/[0-9.\s]/g, '').length >= 2) ? lm.nameAr : rm.nameAr,
             nameEn: lm.nameEn || rm.nameEn || '',
             active: activeToUse,
-            manufacturer: lm.manufacturer || rm.manufacturer || ''
+            manufacturer: lm.manufacturer || rm.manufacturer || '',
+            img: imgToUse
           };
         });
 
@@ -479,12 +493,15 @@ export async function fetchInventory(): Promise<{ medicines: Medicine[]; source:
         merged = mapped;
       }
 
-      // Filter again against deleted IDs and ensure images are set
+      // Filter again against deleted IDs and ensure images are set (upgrade generic placeholders automatically)
       merged = merged
         .filter((m) => !deletedIds.has(String(m.id)))
         .map((m) => ({
           ...m,
-          img: m.img && m.img.trim().length > 5 ? m.img : getMedicineImageUrl(m)
+          img:
+            m.img && m.img.trim().length > 5 && !isPlaceholderOrGenericImage(m.img)
+              ? m.img
+              : getMedicineImageUrl(m, true)
         }));
 
       // Automatically clean and merge any duplicates from remote rows
@@ -597,6 +614,67 @@ export async function createMedicineRemote(med: Medicine): Promise<boolean> {
     console.warn('Could not save medicine to remote Supabase:', err);
     return false;
   }
+}
+
+// Bulk upsert medicines remotely to Supabase in batches of 100
+export async function bulkUpsertMedicinesRemote(
+  meds: Medicine[],
+  onProgress?: (done: number, total: number) => void
+): Promise<number> {
+  if (!meds || meds.length === 0) return 0;
+  let synced = 0;
+  const CHUNK_SIZE = 100;
+
+  for (let i = 0; i < meds.length; i += CHUNK_SIZE) {
+    const chunk = meds.slice(i, i + CHUNK_SIZE);
+    const payloads = chunk.map((med) => ({
+      item_key: String(med.id),
+      code: med.code || null,
+      barcode: med.barcode || null,
+      name_ar: med.nameAr || med.name,
+      name_en: med.nameEn || null,
+      active: med.active || null,
+      company: med.manufacturer || null,
+      price: med.price || 0,
+      qty1: med.qty1 || 0,
+      unit1: med.unit1 || '',
+      qty2: med.qty2 || 0,
+      unit2: med.unit2 || '',
+      image_data_url: med.img || null
+    }));
+
+    try {
+      await apiCall(
+        OLD_SUPABASE_URL,
+        OLD_SUPABASE_KEY,
+        '/rest/v1/pharmacy_inventory?on_conflict=item_key',
+        {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+          body: JSON.stringify(payloads)
+        }
+      );
+      synced += chunk.length;
+    } catch {
+      // Fallback: insert/update individually in small concurrent groups
+      for (let j = 0; j < chunk.length; j += 10) {
+        const sub = chunk.slice(j, j + 10);
+        await Promise.allSettled(
+          sub.map(async (m) => {
+            const ok = await updateMedicineRemote(m);
+            if (!ok) await createMedicineRemote(m);
+            synced++;
+          })
+        );
+      }
+    }
+
+    if (onProgress) {
+      onProgress(Math.min(i + CHUNK_SIZE, meds.length), meds.length);
+    }
+  }
+
+  return synced;
 }
 
 // Update medicine remotely to Supabase pharmacy_inventory and sync locally
@@ -1387,7 +1465,7 @@ export function matchPrescriptionWithInventory(
 
 export async function fillActiveIngredientsBatch(
   medsToProcess: Medicine[]
-): Promise<{ id: string; active: string }[]> {
+): Promise<{ id: string; active: string; form?: string; nameEn?: string }[]> {
   try {
     const res = await fetch('/api/fill-active-ingredients', {
       method: 'POST',
@@ -1426,6 +1504,7 @@ export async function batchAssignMedicineImages(
   forceReassign = true
 ): Promise<{ updatedMeds: Medicine[]; updatedCount: number }> {
   const updatedMeds: Medicine[] = [];
+  const modifiedMeds: Medicine[] = [];
   let updatedCount = 0;
   let count = 0;
   const total = medicines.length;
@@ -1446,8 +1525,7 @@ export async function batchAssignMedicineImages(
 
     if (needsUpdate) {
       updatedCount++;
-      // Sync to remote database in background
-      updateMedicineRemote(updatedMed);
+      modifiedMeds.push(updatedMed);
     }
 
     updatedMeds.push(updatedMed);
@@ -1456,14 +1534,21 @@ export async function batchAssignMedicineImages(
     if (onProgress) {
       onProgress(count, total, updatedMed, needsUpdate);
       // Small tick to ensure smooth visual rendering in the modal progress bar
-      if (count % 3 === 0 || count === total) {
-        await new Promise((r) => setTimeout(r, 12));
+      if (count % 15 === 0 || count === total) {
+        await new Promise((r) => setTimeout(r, 8));
       }
     }
   }
 
   saveLocalInventory(updatedMeds);
   window.dispatchEvent(new CustomEvent('inventory_updated', { detail: updatedMeds }));
+
+  if (modifiedMeds.length > 0) {
+    await bulkUpsertMedicinesRemote(modifiedMeds).catch((err) => {
+      console.warn('Batch image upsert warning:', err);
+    });
+  }
+
   return { updatedMeds, updatedCount };
 }
 

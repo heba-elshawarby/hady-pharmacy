@@ -47,6 +47,25 @@ function getAIClient() {
   });
 }
 
+// Track temporary rate-limit cooldowns per model so exhausted models are skipped cleanly
+const modelCooldownUntil = new Map<string, number>();
+
+function isModelRateLimited(model: string): boolean {
+  const until = modelCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelRateLimited(model: string, errMsg: string) {
+  const isDailyLimit = /per day|daily|20 requests/i.test(errMsg);
+  const cooldownMs = isDailyLimit ? 60 * 60 * 1000 : 60 * 1000;
+  modelCooldownUntil.set(model, Date.now() + cooldownMs);
+}
+
 // Shared helper to infer active ingredients for medications
 app.post('/api/fill-active-ingredients', async (req, res) => {
   try {
@@ -63,7 +82,7 @@ app.post('/api/fill-active-ingredients', async (req, res) => {
       });
     }
 
-    const itemsToProcess = medicines.slice(0, 50).map((m: any) => ({
+    const itemsToProcess = medicines.slice(0, 100).map((m: any) => ({
       id: String(m.id || m.item_key),
       name: m.name || m.nameAr || m.name_ar || '',
       nameEn: m.nameEn || m.name_en || '',
@@ -71,45 +90,88 @@ app.post('/api/fill-active-ingredients', async (req, res) => {
     }));
 
     const prompt = `أنت صيدلي خبير في سوق الدواء المصري وقاعدة بيانات هيئة الدواء المصرية (EDA).
-لكل دواء في القائمة التالية، حدد بدقة المادة الفعالة العلمية (Active Ingredient) بالاسم العلمي الإنجليزي والعربي (مثال: "Paracetamol + Caffeine (باراسيتامول + كافيين)").
-إذا كان المنتج مستحضراً تجميلياً أو شامبو، حدد المواد الفعالة الرئيسية (مثل كافيين، بانثينول، زيوت طبيعية).
+لكل صنف في القائمة التالية، حدد بدقة:
+1. activeIngredient: المادة الفعالة العلمية (Active Ingredient) بالاسم العلمي الإنجليزي والعربي (مثال: "Paracetamol + Caffeine (باراسيتامول + كافيين)"). للمستحضرات والفيتامينات اذكر المكونات الرئيسية.
+2. form: الشكل الصيدلاني بالإنجليزية فقط من هذه القائمة (tablet, capsule, syrup, drops, cream, injection, spray, sachet, shampoo, oil, vitamin, suppository, pack).
+3. nameEn: الاسم التجاري بالإنجليزية إن أمكن استنتاجه (أو اتركه فارغاً لو غير واضح).
+حافظ على نفس الـ id المرفق مع كل صنف دون أي تغيير.
 
 الأدوية:
-${JSON.stringify(itemsToProcess, null, 2)}
-
-أرجع مصفوفة JSON حصراً بهذا التنسيق فقط:
-[
-  {
-    "id": "...",
-    "active": "الاسم العلمي بالإنجليزية والعربية"
-  }
-]`;
+${JSON.stringify(itemsToProcess, null, 2)}`;
 
     let generatedResults: any[] = [];
     let lastErr = '';
-    const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-3.8-flash'];
+    let hitRateLimit = false;
+    const allModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+    const availableModels = allModels.filter((m) => !isModelRateLimited(m));
+    const modelsToTry = availableModels.length > 0 ? availableModels : allModels;
+
     for (const model of modelsToTry) {
       try {
-        const response = await ai.models.generateContent({
+        const interaction = await ai.interactions.create({
           model,
-          contents: prompt,
-          config: { responseMimeType: 'application/json' }
+          input: prompt,
+          store: false,
+          ...(model === 'gemini-4-hydrogen'
+            ? { generation_config: { thinking_level: 'low' as const } }
+            : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string', description: 'Same item id from the input list' },
+                  activeIngredient: {
+                    type: 'string',
+                    description: 'Scientific active pharmaceutical ingredient in English and Arabic, e.g. Paracetamol (باراسيتامول)'
+                  },
+                  form: {
+                    type: 'string',
+                    description: 'Dosage form from: tablet, capsule, syrup, drops, cream, injection, spray, sachet, shampoo, oil, vitamin, suppository, pack'
+                  },
+                  nameEn: { type: 'string', description: 'English brand name if known' }
+                },
+                required: ['id', 'activeIngredient', 'form']
+              }
+            }
+          }
         });
-        const text = response.text || '[]';
-        generatedResults = JSON.parse(text);
-        if (Array.isArray(generatedResults) && generatedResults.length > 0) {
+        const text = interaction.output_text?.trim() || '[]';
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          generatedResults = parsed.map((r: any) => ({
+            id: String(r.id ?? ''),
+            active: String(r.activeIngredient || r.active || '').trim(),
+            form: String(r.form || 'tablet').trim(),
+            nameEn: String(r.nameEn || '').trim()
+          }));
           break;
         }
       } catch (err: any) {
         lastErr = err?.message || String(err);
-        console.warn(`Model ${model} failed in fill-active-ingredients:`, lastErr);
+        if (/429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(lastErr)) {
+          hitRateLimit = true;
+          markModelRateLimited(model, lastErr);
+        }
       }
+    }
+
+    if (generatedResults.length === 0 && lastErr) {
+      const status = hitRateLimit ? 429 : 502;
+      return res.status(status).json({
+        success: false,
+        error: hitRateLimit
+          ? 'تم استهلاك الحد المسموح لطلبات الذكاء الاصطناعي حالياً. يرجى الانتظار قليلاً أو ترقية مفتاح API من الإعدادات.'
+          : lastErr
+      });
     }
 
     return res.json({
       success: true,
-      results: Array.isArray(generatedResults) ? generatedResults : [],
-      lastErr: generatedResults.length === 0 ? lastErr : undefined
+      results: generatedResults
     });
   } catch (error: any) {
     console.error('Error filling active ingredients:', error);
@@ -150,57 +212,81 @@ app.post('/api/analyze-prescription', async (req, res) => {
    - name: الاسم التجاري أو العلمي للدواء بدقة (مثال: Panadol Extra, Concor 5mg, Augmentin 1g, Cataflam 50mg, Brufen, Amoclan, Flumox, C-Retard, إلخ). اكتب الاسم بالإنجليزية كما يكتبه الأطباء و/أو بالعربية إن أمكن.
    - dosage: التركيز والشكل الصيدلي إن وجد (مثل: 500mg أقراص, 1000mg فوار, شراب 120ml).
    - frequency: الجرعة وطريقة الاستخدام إن كانت واضحة بالروشتة (مثل: قرص بعد الأكل مرتين يومياً).
-3. استخرج أي تعليمات هامة للمريض أو تخصص العيادة إن كان مدوناً في أعلى الروشتة.
+3. استخرج أي تعليمات هامة للمريض أو تخصص العيادة إن كان مدوناً في أعلى الروشتة.`;
 
-أرجع النتيجة بصيغة JSON حصراً بهذا الهيكل فقط:
-{
-  "doctorSpecialty": "تخصص الطبيب إن وجد",
-  "notes": "ملاحظات عامة حول الروشتة",
-  "medicines": [
-    {
-      "name": "اسم الدواء بالإنجليزية",
-      "nameAr": "اسم الدواء بالعربية إن أمكن",
-      "dosage": "التركيز والشكل الدوائي",
-      "frequency": "طريقة الاستخدام"
-    }
-  ]
-}`;
+    const allModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+    const availableModels = allModels.filter((m) => !isModelRateLimited(m));
+    const modelsToTry = availableModels.length > 0 ? availableModels : allModels;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: [
-        {
-          role: 'user',
-          parts: [
+    let parsed: any = null;
+    let lastErr = '';
+    let hitRateLimit = false;
+
+    for (const model of modelsToTry) {
+      try {
+        const interaction = await ai.interactions.create({
+          model,
+          input: [
             {
-              inlineData: {
-                mimeType,
-                data: cleanBase64
-              }
+              type: 'image',
+              mime_type: mimeType,
+              data: cleanBase64
             },
             {
+              type: 'text',
               text: prompt
             }
-          ]
-        }
-      ],
-      config: {
-        responseMimeType: 'application/json'
-      }
-    });
+          ],
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                doctorSpecialty: { type: 'string', description: 'Doctor specialty if shown on the prescription' },
+                notes: { type: 'string', description: 'General prescription notes if any' },
+                medicines: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string', description: 'Brand or scientific name in English' },
+                      nameAr: { type: 'string', description: 'Medicine name in Arabic if applicable' },
+                      dosage: { type: 'string', description: 'Strength and dosage form' },
+                      frequency: { type: 'string', description: 'Dosage frequency and instructions' }
+                    },
+                    required: ['name']
+                  }
+                }
+              },
+              required: ['medicines']
+            }
+          }
+        });
 
-    const responseText = response.text || '{}';
-    let parsed: any;
-    try {
-      parsed = JSON.parse(responseText);
-    } catch {
-      // Fallback clean markdown block
-      const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        parsed = JSON.parse(jsonMatch[0]);
-      } else {
-        throw new Error('لم يتمكن الذكاء الاصطناعي من معالجة بيانات الروشتة بالشكل المطلوب.');
+        const responseText = interaction.output_text?.trim() || '{}';
+        parsed = JSON.parse(responseText);
+        if (parsed && Array.isArray(parsed.medicines)) {
+          break;
+        }
+      } catch (err: any) {
+        lastErr = err?.message || String(err);
+        if (/429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(lastErr)) {
+          hitRateLimit = true;
+          markModelRateLimited(model, lastErr);
+        }
       }
+    }
+
+    if (!parsed) {
+      const status = hitRateLimit ? 429 : 502;
+      return res.status(status).json({
+        success: false,
+        error: hitRateLimit
+          ? 'تم استهلاك الحد المسموح للذكاء الاصطناعي حالياً. يرجى المحاولة بعد قليل أو ترقية مفتاح API.'
+          : lastErr || 'لم يتمكن الذكاء الاصطناعي من معالجة صورة الروشتة بالشكل المطلوب.'
+      });
     }
 
     return res.json({
