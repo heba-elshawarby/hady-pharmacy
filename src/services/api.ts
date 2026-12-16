@@ -436,63 +436,46 @@ export async function fetchInventory(): Promise<{ medicines: Medicine[]; source:
           const text = ((m.nameAr || m.name || '') + ' ' + (m.nameEn || '')).trim();
           return text.replace(/[0-9.\s\-_/]/g, '').length >= 2;
         });
-      
-      // Index remote medicines by ID, code, barcode, and Arabic name
-      const remoteMap = new Map<string, Medicine>();
-      mapped.forEach((rm) => {
-        remoteMap.set(String(rm.id), rm);
-        if (rm.code) remoteMap.set(`code:${rm.code}`, rm);
-        if (rm.barcode) remoteMap.set(`bar:${rm.barcode}`, rm);
-        if (rm.nameAr) remoteMap.set(`ar:${norm(rm.nameAr)}`, rm);
-      });
 
-      let merged: Medicine[];
+      // Index local cache only to preserve client-side metadata (department, category, dose, details)
+      // that Supabase does not have dedicated columns for, while keeping Supabase live for stock/price/items.
+      const localMap = new Map<string, Medicine>();
       if (localCustomized && localCustomized.length > 0) {
-        // Filter out any garbage numeric-only rows from local cache
-        const validLocal = localCustomized.filter((lm) => {
-          const text = ((lm.nameAr || lm.name || '') + ' ' + (lm.nameEn || '')).trim();
-          return text.replace(/[0-9.\s\-_/]/g, '').length >= 2;
+        localCustomized.forEach((lm) => {
+          localMap.set(String(lm.id), lm);
+          if (lm.code) localMap.set(`code:${lm.code}`, lm);
+          if (lm.barcode) localMap.set(`bar:${lm.barcode}`, lm);
+          if (lm.nameAr) localMap.set(`ar:${norm(lm.nameAr)}`, lm);
         });
-
-        // Adopt remote active ingredients & valid name corrections into local rows
-        const updatedLocal = validLocal.map((lm) => {
-          const rm =
-            remoteMap.get(String(lm.id)) ||
-            (lm.code ? remoteMap.get(`code:${lm.code}`) : undefined) ||
-            (lm.barcode ? remoteMap.get(`bar:${lm.barcode}`) : undefined) ||
-            (lm.nameAr ? remoteMap.get(`ar:${norm(lm.nameAr)}`) : undefined);
-
-          if (!rm) return lm;
-
-          // Prefer user-edited local active ingredient if present, otherwise take remote
-          const activeToUse = (lm.active && lm.active.trim().length > 0) ? lm.active : (rm.active || '');
-          const imgToUse =
-            lm.img && lm.img.trim().length > 5 && !isPlaceholderOrGenericImage(lm.img)
-              ? lm.img
-              : rm.img && rm.img.trim().length > 5 && !isPlaceholderOrGenericImage(rm.img)
-              ? rm.img
-              : lm.img || rm.img || '';
-
-          return {
-            ...lm,
-            name: (lm.name && lm.name.replace(/[0-9.\s]/g, '').length >= 2) ? lm.name : rm.name,
-            nameAr: (lm.nameAr && lm.nameAr.replace(/[0-9.\s]/g, '').length >= 2) ? lm.nameAr : rm.nameAr,
-            nameEn: lm.nameEn || rm.nameEn || '',
-            active: activeToUse,
-            manufacturer: lm.manufacturer || rm.manufacturer || '',
-            img: imgToUse
-          };
-        });
-
-        const localIds = new Set(updatedLocal.map((m) => String(m.id)));
-        const newRemoteAdditions = mapped.filter((m) => !localIds.has(String(m.id)) && !deletedIds.has(String(m.id)));
-        merged = [...updatedLocal, ...newRemoteAdditions];
-      } else if (localCustomized && localCustomized.length === 0 && deletedIds.size > 0) {
-        // All items or specific items were deleted locally
-        merged = mapped;
-      } else {
-        merged = mapped;
       }
+
+      let merged: Medicine[] = mapped.map((rm) => {
+        const lm =
+          localMap.get(String(rm.id)) ||
+          (rm.code ? localMap.get(`code:${rm.code}`) : undefined) ||
+          (rm.barcode ? localMap.get(`bar:${rm.barcode}`) : undefined) ||
+          (rm.nameAr ? localMap.get(`ar:${norm(rm.nameAr)}`) : undefined);
+
+        if (!lm) return rm;
+
+        const activeToUse = rm.active && rm.active.trim().length > 0 ? rm.active : lm.active || '';
+        const imgToUse =
+          rm.img && rm.img.trim().length > 5 && !isPlaceholderOrGenericImage(rm.img)
+            ? rm.img
+            : lm.img && lm.img.trim().length > 5 && !isPlaceholderOrGenericImage(lm.img)
+            ? lm.img
+            : rm.img || lm.img || '';
+
+        return {
+          ...rm,
+          active: activeToUse,
+          img: imgToUse,
+          department: lm.department || rm.department,
+          category: lm.category || rm.category,
+          dose: rm.dose || lm.dose,
+          details: rm.details || lm.details
+        };
+      });
 
       // Filter again against deleted IDs, auto-classify departments/categories, and upgrade generic placeholders automatically
       merged = merged
